@@ -34,7 +34,7 @@
 
 ```toml
 [dependencies]
-bevy_gameplay_tag = "0.4.0"
+bevy_gameplay_tag = "0.3.0"
 bevy = "0.20.1"
 ```
 
@@ -204,8 +204,7 @@ src/
 
 | Bevy 版本 | Crate 版本 |
 | --- | --- |
-| 0.20.1 | 0.4.0 |
-| 0.19.0 | 0.3.0 |
+| 0.20.1 | 0.3.0 |
 
 ## 许可证
 
