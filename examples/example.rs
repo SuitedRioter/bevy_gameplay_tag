@@ -1,25 +1,14 @@
 use bevy::prelude::*;
-use bevy_gameplay_tag::{
-    gameplay_tag, gameplay_tag_names, GameplayTagCountContainer, GameplayTagEventType,
-    GameplayTagsManager, GameplayTagsPlugin, OnGameplayEffectTagCountChanged,
-};
+use bevy_gameplay_tag::prelude::*;
 use bevy_inspector_egui::{bevy_egui::EguiPlugin, quick::WorldInspectorPlugin};
 
-/// Tag name constants — keep all tag strings in one place.
-/// Use `tags_manager.require_tag(...)` during startup if you want to fail fast on missing JSON entries.
-mod tags {
-    use super::gameplay_tag_names;
-
-    gameplay_tag_names! {
-        pub DAMAGED = "Status.Damaged";
-        pub BUFF_STRENGTH = "Buff.Strength";
+define_gameplay_tags! {
+    /// 示例使用的强类型 GameplayTag 句柄集合。
+    struct DemoTags {
+        status: "Status",
+        damaged: "Status.Damaged" => "受伤状态",
+        buff_strength: "Buff.Strength" => "力量增益",
     }
-}
-
-#[derive(Resource, Clone)]
-struct DemoTags {
-    damaged: bevy_gameplay_tag::GameplayTag,
-    buff_strength: bevy_gameplay_tag::GameplayTag,
 }
 
 fn main() {
@@ -27,10 +16,10 @@ fn main() {
         .add_plugins(DefaultPlugins)
         .add_plugins(EguiPlugin::default())
         .add_plugins(WorldInspectorPlugin::new())
-        .add_plugins(GameplayTagsPlugin::with_data_path(
-            "examples/tag_data.json",
-        ))
-        .add_systems(Startup, (cache_demo_tags, setup, print_controls).chain())
+        .add_plugins(GameplayTagPlugin)
+        .register_gameplay_tags_from_json_file("examples/tag_data.json")
+        .init_resource::<DemoTags>()
+        .add_systems(Startup, (setup, print_controls).chain())
         .add_systems(
             Update,
             (apply_damage_system, apply_buff_system, display_tag_counts),
@@ -38,35 +27,30 @@ fn main() {
         .run();
 }
 
-fn cache_demo_tags(mut commands: Commands, tags_manager: Res<GameplayTagsManager>) {
-    let damaged = tags_manager.expect_tag(tags::DAMAGED);
-    let buff_strength = tags_manager.expect_tag(tags::BUFF_STRENGTH);
-
-    commands.insert_resource(DemoTags {
-        damaged,
-        buff_strength,
-    });
-}
-
 fn print_controls() {
     info!("=== 按键说明 ===");
     info!("  Space  — 给 Player 添加 1 层 Status.Damaged");
     info!("  B      — 将 Player 的 Buff.Strength 设置为 3 层");
     info!("  R      — 减少 1 层 Buff.Strength");
+    info!("  C      — 清空 Player 的所有标签");
     info!("  I      — 打印当前标签计数");
     info!("================");
 }
 
 fn setup(mut commands: Commands) {
     let player = commands
-        .spawn((Name::new("Player"), GameplayTagCountContainer::new()))
+        .spawn((Name::new("Player"), GameplayTags::new()))
         .id();
-    commands.entity(player).observe(on_player_tag_changed);
+    commands
+        .entity(player)
+        .observe(on_player_tag_added)
+        .observe(on_player_tag_removed)
+        .observe(on_player_tag_count_changed);
 
     let enemy = commands
-        .spawn((Name::new("Enemy"), GameplayTagCountContainer::new()))
+        .spawn((Name::new("Enemy"), GameplayTags::new()))
         .id();
-    commands.entity(enemy).observe(on_enemy_tag_changed);
+    commands.entity(enemy).observe(on_enemy_tag_added);
 
     commands.spawn((
         Name::new("Camera"),
@@ -75,93 +59,123 @@ fn setup(mut commands: Commands) {
     ));
 }
 
-fn on_player_tag_changed(trigger: On<OnGameplayEffectTagCountChanged>, query: Query<&Name>) {
-    let event = trigger.event();
-    let name = query.get(event.entity).unwrap();
-
-    match event.event_type {
-        GameplayTagEventType::NewOrRemoved => {
-            if event.new_count > 0 {
-                info!("{} 获得新标签: {:?}", name, event.tag);
-            } else {
-                info!("{} 失去标签: {:?}", name, event.tag);
-            }
-        }
-        GameplayTagEventType::AnyCountChanged => {
-            info!("{} 标签 {:?} 计数变更为: {}", name, event.tag, event.new_count);
-        }
+fn on_player_tag_added(
+    on: On<GameplayTagAdded>,
+    query: Query<&Name>,
+    registry: Res<GameplayTagRegistry>,
+) {
+    if let Ok(name) = query.get(on.entity) {
+        let tag_name = registry.name(on.tag).unwrap_or("<unknown>");
+        info!("{name} 获得新标签: {tag_name}");
     }
 }
 
-fn on_enemy_tag_changed(trigger: On<OnGameplayEffectTagCountChanged>, query: Query<&Name>) {
-    let event = trigger.event();
-    let name = query.get(event.entity).unwrap();
+fn on_player_tag_removed(
+    on: On<GameplayTagRemoved>,
+    query: Query<&Name>,
+    registry: Res<GameplayTagRegistry>,
+) {
+    if let Ok(name) = query.get(on.entity) {
+        let tag_name = registry.name(on.tag).unwrap_or("<unknown>");
+        info!("{name} 失去标签: {tag_name}");
+    }
+}
 
-    if event.event_type == GameplayTagEventType::NewOrRemoved {
-        info!("敌人 {} 标签状态变化: {:?} -> {}", name, event.tag, event.new_count);
+fn on_player_tag_count_changed(
+    on: On<GameplayTagCountChanged>,
+    query: Query<&Name>,
+    registry: Res<GameplayTagRegistry>,
+) {
+    if let Ok(name) = query.get(on.entity) {
+        let tag_name = registry.name(on.tag).unwrap_or("<unknown>");
+        info!(
+            "{name} 标签 {tag_name} 计数变更: {} -> {}",
+            on.old_count, on.new_count
+        );
+    }
+}
+
+fn on_enemy_tag_added(
+    on: On<GameplayTagAdded>,
+    query: Query<&Name>,
+    registry: Res<GameplayTagRegistry>,
+) {
+    if let Ok(name) = query.get(on.entity) {
+        let tag_name = registry.name(on.tag).unwrap_or("<unknown>");
+        info!("敌人 {name} 获得标签: {tag_name}");
     }
 }
 
 fn apply_damage_system(
-    mut query: Query<(Entity, &Name, &mut GameplayTagCountContainer)>,
+    query: Query<(Entity, &Name), With<GameplayTags>>,
     tags: Res<DemoTags>,
-    tags_manager: Res<GameplayTagsManager>,
     mut commands: Commands,
     keyboard: Res<ButtonInput<KeyCode>>,
 ) {
     if keyboard.just_pressed(KeyCode::Space) {
-        for (entity, name, mut tag_container) in query.iter_mut() {
+        for (entity, name) in &query {
             if name.as_str() == "Player" {
                 info!("玩家受到伤害!");
-                tag_container.update_tag_count(&tags.damaged, 1, &tags_manager, &mut commands, entity);
+                commands.entity(entity).add_gameplay_tag(tags.damaged);
             }
         }
     }
 }
 
 fn apply_buff_system(
-    mut query: Query<(Entity, &Name, &mut GameplayTagCountContainer)>,
+    query: Query<(Entity, &Name, &GameplayTags)>,
     tags: Res<DemoTags>,
-    tags_manager: Res<GameplayTagsManager>,
     mut commands: Commands,
     keyboard: Res<ButtonInput<KeyCode>>,
 ) {
     if keyboard.just_pressed(KeyCode::KeyB) {
-        for (entity, name, mut tag_container) in query.iter_mut() {
+        for (entity, name, _) in &query {
             if name.as_str() == "Player" {
-                info!("玩家获得增益!");
-                tag_container.set_tag_count(&tags.buff_strength, 3, &tags_manager, &mut commands, entity);
+                info!("玩家获得力量增益 (3 层)!");
+                commands
+                    .entity(entity)
+                    .set_gameplay_tag_count(tags.buff_strength, 3);
             }
         }
     }
 
     if keyboard.just_pressed(KeyCode::KeyR) {
-        for (entity, name, mut tag_container) in query.iter_mut() {
+        for (entity, name, owned_tags) in &query {
             if name.as_str() == "Player" {
-                let current_count = tag_container.get_tag_count(&tags.buff_strength);
+                let current_count = owned_tags.count(tags.buff_strength);
                 if current_count > 0 {
-                    info!("移除1层增益,当前: {}", current_count);
-                    tag_container.update_tag_count(&tags.buff_strength, -1, &tags_manager, &mut commands, entity);
+                    info!("移除 1 层力量增益，当前: {current_count}");
+                    commands
+                        .entity(entity)
+                        .remove_gameplay_tag(tags.buff_strength);
                 }
+            }
+        }
+    }
+
+    if keyboard.just_pressed(KeyCode::KeyC) {
+        for (entity, name, _) in &query {
+            if name.as_str() == "Player" {
+                info!("清空玩家所有标签!");
+                commands.entity(entity).clear_gameplay_tags();
             }
         }
     }
 }
 
 fn display_tag_counts(
-    query: Query<(&Name, &GameplayTagCountContainer)>,
+    query: Query<(&Name, &GameplayTags)>,
     tags: Res<DemoTags>,
     keyboard: Res<ButtonInput<KeyCode>>,
 ) {
     if keyboard.just_pressed(KeyCode::KeyI) {
-        let _ = gameplay_tag!(tags::DAMAGED);
-
         info!("=== 标签计数信息 ===");
-        for (name, tag_container) in query.iter() {
-            info!("实体: {}", name);
-            info!("  受伤层数: {}", tag_container.get_tag_count(&tags.damaged));
-            info!("  增益层数: {}", tag_container.get_tag_count(&tags.buff_strength));
-            if tag_container.has_matching_gameplay_tag(&tags.damaged) {
+        for (name, owned_tags) in &query {
+            info!("实体: {name}");
+            info!("  Status 聚合层数: {}", owned_tags.count(tags.status));
+            info!("  受伤层数: {}", owned_tags.count(tags.damaged));
+            info!("  增益层数: {}", owned_tags.count(tags.buff_strength));
+            if owned_tags.has_tag(tags.damaged) {
                 info!("  当前处于受伤状态");
             }
         }
