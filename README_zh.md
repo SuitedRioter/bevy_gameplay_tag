@@ -1,499 +1,212 @@
 # Bevy Gameplay Tag
 
-一个为 Bevy 游戏引擎设计的强大而灵活的层级游戏标签系统，灵感来源于虚幻引擎的 Gameplay Tag 系统。
+一个面向 Bevy 游戏引擎的轻量级层级 GameplayTag 系统，设计灵感来源于虚幻引擎（Unreal Engine）的 Gameplay Tags。
 
-[![License](https://img.shields.io/badge/license-MIT%2FApache-blue.svg)](LICENSE-MIT)
-[![Bevy](https://img.shields.io/badge/Bevy-0.18-blue)](https://bevyengine.org)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Bevy](https://img.shields.io/badge/Bevy-0.20.1-blue)](https://bevyengine.org)
 
 [English](README.md) | [简体中文](README_zh.md)
 
-## 特性
+## 核心特性
 
-- **层级标签系统**：创建父子标签关系（例如：`Ability.Skill.Fire`）
-- **灵活匹配**：支持精确匹配和层级匹配两种模式
-- **引用计数**：跟踪标签计数并自动触发事件通知
-- **复杂查询**：使用布尔逻辑构建复杂的标签查询
-- **事件驱动**：使用观察者模式响应标签变化
-- **JSON 配置**：在外部 JSON 文件中定义标签层级结构
-- **高性能**：通过字符串驻留和二分查找优化性能
-- **类型安全**：利用 Rust 的类型系统提供编译时安全保障
+- **4 字节紧凑句柄**：`GameplayTag(NonZeroU32)` 具备空位优化（`Option<GameplayTag>` 同样仅占 4 字节），支持廉价 `Copy`、`Eq`、`Ord` 与 `Hash`。
+- **World 作用域注册表**：`GameplayTagRegistry` 作为 Bevy `Resource` 存储（无全局静态单例），天然支持多 `World` 实例与并行测试完全隔离。
+- **零注册表借用的只读查询**：`GameplayTagContainer` 在写入时预展开隐式父标签，只读查询（`has_tag`、`has_any`、`has_all`、`GameplayTagQuery`、`GameplayTagRequirements`）可直接通过 `Query<&GameplayTags>` 完成。
+- **引用计数与 RAII 批量事务**：`GameplayTagCountContainer` 支持多来源叠层、祖先计数传播、有效差值钳制（防止过度扣减破坏同级标签），并通过 `TagCountBatch` 在批量修改结束或析构时统一重建父标签。
+- **双事件通道**：
+  - 即时响应式 `EntityEvent`：`GameplayTagCountChanged`、`GameplayTagAdded`、`GameplayTagRemoved`
+  - 帧缓冲 `Message`：`GameplayTagChangeMessage`（支持 `MessageReader` 拉取式批量处理）
+- **代数布尔表达式查询**：`GameplayTagQueryExpr` / `GameplayTagQuery` 在编译期杜绝非法混合节点和循环图，并支持原地快速替换标签槽位。
+- **强类型声明宏与 JSON 加载器**：`define_gameplay_tags!` 生成实现 `Resource + FromWorld` 的强类型句柄集合；可选 JSON 加载器兼容 `name`/`desc`、`Name`/`Desc`、`tagName`/`description` 与 `tag_name`/`description`。
+- **零渲染强绑定**：核心仅依赖 `bevy_app`、`bevy_ecs` 与 `log`（`serde`、`serde_json`、`bevy_reflect` 均为可选），适用于 2D、3D 与无头逻辑服务。
 
-## 安装
+## Feature Flags
 
-在你的 `Cargo.toml` 中添加：
-
-```toml
-[dependencies]
-bevy_gameplay_tag = "0.2.0"
-bevy = "0.18.1"
-```
+| Feature | 默认开启 | 说明 |
+| --- | --- | --- |
+| `json` | **是** | 启用 `serde` 与 `serde_json` 加载能力（`load_from_json_str`、`load_from_json_file`、`register_gameplay_tags_from_json`、`register_gameplay_tags_from_json_file`）。 |
+| `serde` | 经由 `json` | 为 `GameplayTagName` 与 `GameplayTagTableRow` 启用序列化/反序列化。 |
+| `reflect` | 否 | 为核心标签类型、组件与事件派生并注册 `bevy_reflect::Reflect`。 |
 
 ## 快速开始
 
-### 1. 添加插件
+在 `Cargo.toml` 中添加依赖：
+
+```toml
+[dependencies]
+bevy_gameplay_tag = "0.4.0"
+bevy = "0.20.1"
+```
+
+使用 `define_gameplay_tags!` 定义强类型标签句柄，给实体挂载 `GameplayTags`，通过 `EntityCommands` 原子更新并通过观察者响应变化：
 
 ```rust
 use bevy::prelude::*;
-use bevy_gameplay_tag::GameplayTagsPlugin;
+use bevy_gameplay_tag::prelude::*;
+
+define_gameplay_tags! {
+    pub struct CombatTags {
+        pub status: "Status",
+        pub status_burn: "Status.Debuff.Burn" => "持续火焰伤害",
+        pub status_freeze: "Status.Debuff.Freeze" => "无法行动",
+        pub status_haste: "Status.Buff.Haste",
+    }
+}
 
 fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
-        .add_plugins(GameplayTagsPlugin::default())
+        .add_plugins(GameplayTagPlugin)
+        .init_resource::<CombatTags>()
+        .add_systems(Startup, setup)
         .run();
 }
+
+fn setup(mut commands: Commands, tags: Res<CombatTags>) {
+    let hero = commands.spawn(GameplayTags::new()).id();
+    commands.entity(hero).observe(on_tag_added);
+    commands.entity(hero).add_gameplay_tag(tags.status_burn);
+}
+
+fn on_tag_added(on: On<GameplayTagAdded>, registry: Res<GameplayTagRegistry>) {
+    let name = registry.name(on.tag).unwrap_or("<unknown>");
+    info!("实体 {} 获得标签: {name}", on.entity);
+}
 ```
 
-### 2. 定义标签（JSON）
+## 从 JSON 加载标签
 
-创建一个 `tag_data.json` 文件：
+`GameplayTagTableRow` 兼容 `name`/`desc`、`Name`/`Desc`、`tagName`/`description` 以及 `tag_name`/`description`：
 
 ```json
-{
-    "GameplayTagList": [
-        {
-            "Tag": "Ability",
-            "DevComment": "所有技能的根标签"
-        },
-        {
-            "Tag": "Ability.Skill",
-            "DevComment": "技能子类别"
-        },
-        {
-            "Tag": "Ability.Skill.Fire",
-            "DevComment": "火焰技能"
-        },
-        {
-            "Tag": "Status.Buff",
-            "DevComment": "正面状态效果"
-        },
-        {
-            "Tag": "Status.Debuff",
-            "DevComment": "负面状态效果"
-        }
-    ]
-}
+[
+  { "name": "Status.Buff.Haste", "desc": "移动速度提升" },
+  { "tag_name": "Status.Debuff.Silence", "description": "无法释放技能" }
+]
 ```
 
-在应用中加载：
+在 App 启动时注册：
 
 ```rust
-use bevy_gameplay_tag::{GameplayTagsPlugin, GameplayTagsSettings};
+use bevy_app::App;
+use bevy_gameplay_tag::prelude::*;
 
-App::new()
-    .add_plugins(GameplayTagsPlugin::new("assets/tag_data.json"))
-    .run();
+let mut app = App::new();
+app.add_plugins(GameplayTagPlugin)
+    .register_gameplay_tags_from_json_file("examples/tag_data.json");
 ```
 
-### 3. 在游戏中使用标签
+如需显式处理错误，可直接调用 `GameplayTagRegistry::load_from_json_str` 或 `load_from_json_file`。
+
+## 修改与监听实体标签
+
+### 使用 `EntityCommands`（常规系统）
 
 ```rust
-use bevy::prelude::*;
-use bevy_gameplay_tag::*;
+commands.entity(entity).add_gameplay_tag(tags.status_burn);
+commands.entity(entity).remove_gameplay_tag(tags.status_burn);
+commands.entity(entity).set_gameplay_tag_count(tags.status_haste, 3);
+commands.entity(entity).clear_gameplay_tags();
 
-fn setup(mut commands: Commands) {
-    // 生成一个带有标签计数容器的实体
-    commands.spawn(GameplayTagCountContainer::new());
-}
+// 原子多步事务（所有变更提交完成后再统一分发事件）
+commands
+    .entity(entity)
+    .apply_gameplay_tag_changes(move |counts, registry, changes| {
+        let mut batch = counts.batch(registry, changes);
+        batch.update_tag_count(tags.status_burn, -1);
+        batch.update_tag_count(tags.status_haste, 1);
+        batch.finish();
+    });
+```
 
-fn add_tags_system(
-    mut query: Query<(Entity, &mut GameplayTagCountContainer)>,
-    tags_manager: Res<GameplayTagsManager>,
-    mut commands: Commands,
+### 使用同步 `World` 辅助函数（独占系统 / 测试）
+
+- `update_entity_tag_count(world, entity, tag, delta)`
+- `update_entity_tag_counts(world, entity, &container, delta)`
+- `set_entity_tag_count(world, entity, tag, new_count)`
+- `notify_entity_tag_stack_change(world, entity, tag)`
+- `clear_entity_gameplay_tags(world, entity)`
+- `apply_entity_tag_changes(world, entity, |counts, registry, changes| { ... })`
+
+### 只读查询与缓冲消息
+
+```rust
+fn check_status(
+    query: Query<&GameplayTags>,
+    tags: Res<CombatTags>,
+    mut reader: MessageReader<GameplayTagChangeMessage>,
 ) {
-    for (entity, mut tag_container) in query.iter_mut() {
-        let fire_skill = GameplayTag::new("Ability.Skill.Fire");
-
-        // 添加标签（计数增加 1）
-        tag_container.update_tag_count(
-            &fire_skill,
-            1,
-            &tags_manager,
-            &mut commands,
-            entity,
-        );
-
-        // 检查实体是否拥有该标签
-        if tag_container.has_matching_gameplay_tag(&fire_skill) {
-            println!("实体拥有火焰技能！");
+    for owned in &query {
+        if owned.has_tag(tags.status) {
+            let stacks = owned.count(tags.status_burn);
+            let _ = stacks;
         }
+    }
 
-        // 检查父标签（层级匹配）
-        let ability_tag = GameplayTag::new("Ability");
-        if tag_container.has_matching_gameplay_tag(&ability_tag) {
-            println!("实体拥有某种技能！");
-        }
+    for msg in reader.read() {
+        let _ = (msg.entity, msg.change);
     }
 }
 ```
 
-## 核心概念
-
-### GameplayTag（游戏标签）
-
-表示单个标签的基本构建块：
+## 查询与条件校验
 
 ```rust
-let tag = GameplayTag::new("Ability.Skill.Fire");
+use bevy_gameplay_tag::prelude::*;
 
-// 精确匹配
-tag.matches_tag_exact(&other_tag);
+let query = GameplayTagQuery::build(GameplayTagQueryExpr::all_expr([
+    GameplayTagQueryExpr::all_tags([tags.status_haste]),
+    GameplayTagQueryExpr::no_tags([tags.status_freeze]),
+]))
+.with_description("处于加速且未被冰冻");
 
-// 层级匹配（Fire 可以匹配 Ability.Skill）
-tag.matches_tag(&parent_tag, &tags_manager);
-```
-
-### GameplayTagContainer（标签容器）
-
-具有查询功能的标签集合：
-
-```rust
-let mut container = GameplayTagContainer::new();
-
-// 添加标签
-container.add_tag(fire_tag, &tags_manager);
-container.add_tag(ice_tag, &tags_manager);
-
-// 查询标签
-container.has_tag(&fire_tag);              // 检查标签或父标签
-container.has_tag_exact(&fire_tag);        // 仅精确匹配
-container.has_any(&other_container);       // 任意交集
-container.has_all(&required_tags);         // 包含所有标签
-```
-
-### GameplayTagCountContainer（计数标签容器）
-
-带有事件通知的引用计数标签：
-
-```rust
-let mut tag_container = GameplayTagCountContainer::new();
-
-// 增加标签计数
-tag_container.update_tag_count(&tag, 1, &tags_manager, &mut commands, entity);
-
-// 减少标签计数
-tag_container.update_tag_count(&tag, -1, &tags_manager, &mut commands, entity);
-
-// 设置绝对计数
-tag_container.set_tag_count(&tag, 5, &tags_manager, &mut commands, entity);
-
-// 获取当前计数
-let count = tag_container.get_tag_count(&tag);
-```
-
-### 标签变更事件
-
-使用 Bevy 的观察者模式响应标签变化：
-
-```rust
-fn setup(mut commands: Commands) {
-    let entity = commands.spawn(GameplayTagCountContainer::new()).id();
-
-    // 观察标签变化
-    commands.entity(entity).observe(on_tag_changed);
-}
-
-fn on_tag_changed(trigger: Trigger<OnGameplayEffectTagCountChanged>) {
-    let event = trigger.event();
-
-    match event.event_type {
-        GameplayTagEventType::NewOrRemoved => {
-            println!("标签 {} 被添加或移除", event.tag);
-        }
-        GameplayTagEventType::AnyCountChanged => {
-            println!("标签 {} 的计数变更为 {}", event.tag, event.tag_count);
-        }
-    }
-}
-```
-
-### 复杂查询
-
-使用布尔逻辑构建复杂的标签查询：
-
-```rust
-// 创建查询表达式
-let mut expr = GameplayTagQueryExpression::new();
-expr.all_tags_match()
-    .add_tag(GameplayTag::new("Ability.Skill.Fire"));
-expr.no_tags_match()
-    .add_tag(GameplayTag::new("Status.Debuff.Silence"));
-
-let query = GameplayTagQuery::new(expr);
-
-// 对容器进行测试
-if query.matches(&container) {
-    println!("实体可以施放火焰技能！");
-}
-```
-
-### 标签需求
-
-定义声明式的标签需求：
-
-```rust
 let mut requirements = GameplayTagRequirements::new();
+requirements.require_tags.add_tag(tags.status_haste, &registry);
+requirements.ignore_tags.add_tag(tags.status_freeze, &registry);
 
-// 必须拥有这些标签
-requirements.require_tags.add_tag(
-    GameplayTag::new("Ability.Skill"),
-    &tags_manager
-);
-
-// 不能拥有这些标签
-requirements.ignore_tags.add_tag(
-    GameplayTag::new("Status.Debuff.Silence"),
-    &tags_manager
-);
-
-// 检查是否满足需求
-if requirements.requirements_met(&entity_tags) {
-    println!("可以使用技能！");
-}
+let passes_query = owned_tags.matches_query(&query);
+let meets_req = owned_tags.meets_requirements(&requirements);
 ```
 
-## 使用场景
+## 示例程序
 
-### 技能系统
-
-```rust
-// 定义技能标签
-let fire_skill = GameplayTag::new("Ability.Skill.Fire");
-let cooldown = GameplayTag::new("Cooldown.Skill.Fire");
-
-// 施放技能
-tag_container.update_tag_count(&fire_skill, 1, &tags_manager, &mut commands, entity);
-tag_container.update_tag_count(&cooldown, 1, &tags_manager, &mut commands, entity);
-
-// 检查技能是否在冷却中
-if tag_container.has_matching_gameplay_tag(&cooldown) {
-    println!("技能正在冷却中！");
-}
-```
-
-### Buff/Debuff 系统
-
-```rust
-// 使用引用计数叠加 Buff
-let strength_buff = GameplayTag::new("Status.Buff.Strength");
-
-// 添加 3 层
-tag_container.update_tag_count(&strength_buff, 3, &tags_manager, &mut commands, entity);
-
-// 获取层数
-let stacks = tag_container.get_tag_count(&strength_buff);
-println!("力量 Buff 有 {} 层", stacks);
-```
-
-### 状态机
-
-```rust
-// 将状态定义为标签
-let idle = GameplayTag::new("State.Idle");
-let running = GameplayTag::new("State.Running");
-let jumping = GameplayTag::new("State.Jumping");
-
-// 状态转换
-tag_container.set_tag_count(&idle, 0, &tags_manager, &mut commands, entity);
-tag_container.set_tag_count(&running, 1, &tags_manager, &mut commands, entity);
-```
-
-### 队伍/阵营系统
-
-```rust
-let player_team = GameplayTag::new("Teams.Player");
-let monster_team = GameplayTag::new("Teams.Monster");
-
-// 检查实体是否在同一队伍
-if entity1_tags.has_any(&entity2_tags) {
-    println!("同一队伍！");
-}
-```
-
-### 物品系统
-
-```rust
-// 定义物品类型标签
-let equipment = GameplayTag::new("Item.Type.Equipment");
-let weapon = GameplayTag::new("Item.Type.Equipment.Weapon");
-let consumable = GameplayTag::new("Item.Type.Consumable");
-
-// 物品属性标签
-let useable = GameplayTag::new("Item.Interaction.Useable");
-let dismantleable = GameplayTag::new("Item.Interaction.Dismantleable");
-
-// 查询所有装备类物品
-if item_tags.has_tag(&equipment) {
-    println!("这是一件装备");
-}
-
-// 检查物品是否可使用
-if item_tags.has_tag_exact(&useable) {
-    println!("物品可以使用");
-}
-```
-
-### AI 行为树
-
-```rust
-// 定义 AI 状态标签
-let alert = GameplayTag::new("AI.State.Alert");
-let patrolling = GameplayTag::new("AI.State.Patrolling");
-let chasing = GameplayTag::new("AI.State.Chasing");
-
-// 定义感知标签
-let can_see_player = GameplayTag::new("AI.Perception.CanSeePlayer");
-let can_hear_player = GameplayTag::new("AI.Perception.CanHearPlayer");
-
-// 行为树条件检查
-if ai_tags.has_matching_gameplay_tag(&can_see_player)
-    && !ai_tags.has_matching_gameplay_tag(&chasing) {
-    // 切换到追逐状态
-    ai_tags.set_tag_count(&chasing, 1, &tags_manager, &mut commands, entity);
-}
-```
-
-### RPG 角色属性系统
-
-```rust
-// 定义角色职业标签
-let warrior = GameplayTag::new("Class.Warrior");
-let mage = GameplayTag::new("Class.Mage");
-let rogue = GameplayTag::new("Class.Rogue");
-
-// 定义装备需求
-let mut sword_requirements = GameplayTagRequirements::new();
-sword_requirements.require_tags.add_tag(warrior, &tags_manager);
-
-// 检查角色是否可以装备
-if sword_requirements.requirements_met(&character_tags) {
-    println!("战士可以装备这把剑");
-}
-
-// 定义技能学习需求
-let mut fireball_requirements = GameplayTagRequirements::new();
-fireball_requirements.require_tags.add_tag(mage, &tags_manager);
-fireball_requirements.require_tags.add_tag(
-    GameplayTag::new("Level.10"),
-    &tags_manager
-);
-
-if fireball_requirements.requirements_met(&character_tags) {
-    println!("法师达到 10 级，可以学习火球术");
-}
-```
-
-## 性能优化
-
-- **字符串驻留**：使用 `string_cache` 实现高效的字符串存储和比较
-- **二分查找**：在排序容器中实现 O(log n) 的标签查找
-- **延迟更新**：仅在必要时更新父标签
-- **高效计数**：基于 HashMap 的引用计数
-
-## 示例
-
-查看 [examples](examples/) 目录获取完整的工作示例：
+运行交互式示例（启用 `reflect` 特性以便 `WorldInspectorPlugin` 检查组件）：
 
 ```bash
-cargo run --example example
+cargo run --example example --features reflect
+```
+
+| 按键 | 行为 |
+| --- | --- |
+| Space | 给 Player 增加 1 层 `Status.Damaged` |
+| B | 将 `Buff.Strength` 设为 3 层 |
+| R | 移除 1 层 `Buff.Strength` |
+| C | 清空 Player 的所有标签 |
+| I | 打印所有实体当前标签计数 |
+
+## 架构概览
+
+```text
+src/
+├── lib.rs              # 插件入口、prelude 与公共导出
+├── tag.rs              # 4 字节 GameplayTag 句柄、GameplayTagName 与错误类型
+├── registry.rs         # World 作用域 GameplayTagRegistry 与 TagNode 层级树
+├── container.rs        # 预展开父标签的有序 GameplayTagContainer
+├── count_container.rs  # 引用计数容器、TagCountChange 与 RAII TagCountBatch
+├── query.rs            # 代数布尔表达式 GameplayTagQueryExpr 与 GameplayTagQuery
+├── requirements.rs     # 标准 require / ignore / query 组合条件
+├── loader.rs           # GameplayTagTableRow 与可选 JSON 加载辅助方法
+├── macros.rs           # define_gameplay_tags! 强类型标签宏
+└── ecs.rs              # GameplayTags 组件、EntityEvent、Message、Commands 与 App 扩展
 ```
 
 ## 兼容性
 
-| Bevy 版本 | 插件版本 |
-| --------- | -------- |
-| 0.18      | 0.1.0    |
-
-## 架构设计
-
-### 模块结构
-
-```
-src/
-├── lib.rs                          # 模块导出
-├── gameplay_tag.rs                 # 核心标签定义
-├── gameplay_tags_manager.rs        # 标签管理器
-├── gameplay_tag_container.rs       # 标签容器和查询系统
-├── gameplay_tag_count_container.rs # 引用计数标签容器
-├── gameplay_tag_requirements.rs    # 标签需求系统
-└── gameplay_tags_plugin.rs         # Bevy 插件集成
-```
-
-### 设计理念
-
-1. **层级结构**：标签使用点号分隔的层级命名（如 `A.B.C`），自动建立父子关系
-2. **引用计数**：支持标签的叠加效果，适用于 Buff/Debuff 等需要计数的场景
-3. **事件驱动**：标签变化时自动触发事件，便于其他系统响应
-4. **查询灵活**：支持精确匹配、层级匹配、布尔逻辑组合等多种查询方式
-5. **ECS 集成**：完全基于 Bevy 的 ECS 架构，充分利用组件系统的优势
-
-## 最佳实践
-
-### 标签命名规范
-
-建议使用清晰的层级命名结构：
-
-```
-根类别.子类别.具体项
-例如：
-- Ability.Skill.Fire
-- Status.Buff.Strength
-- Item.Type.Equipment.Weapon
-- AI.State.Patrolling
-```
-
-### 标签组织建议
-
-1. **按功能分类**：将相关标签组织在同一层级下
-2. **避免过深层级**：建议不超过 4-5 层
-3. **使用有意义的名称**：标签名应该自解释
-4. **保持一致性**：在整个项目中使用统一的命名风格
-
-### 性能建议
-
-1. **预加载标签**：在游戏启动时通过 JSON 加载所有标签定义
-2. **复用容器**：避免频繁创建和销毁标签容器
-3. **批量操作**：尽可能批量添加或移除标签
-4. **合理使用事件**：只在必要时监听标签变化事件
-
-## 架构设计
-
-### 模块结构
-
-```
-src/
-├── lib.rs                          # 模块导出
-├── gameplay_tag.rs                 # 核心标签定义
-├── gameplay_tags_manager.rs        # 标签管理器
-├── gameplay_tag_container.rs       # 标签容器和查询系统
-├── gameplay_tag_count_container.rs # 引用计数标签容器
-├── gameplay_tag_requirements.rs    # 标签需求系统
-└── gameplay_tags_plugin.rs         # Bevy 插件集成
-```
-
-### 设计理念
-
-1. **层级结构**：标签使用点号分隔的层级命名（如 `A.B.C`），自动建立父子关系
-2. **引用计数**：支持标签的叠加效果，适用于 Buff/Debuff 等需要计数的场景
-3. **事件驱动**：标签变化时自动触发事件，便于其他系统响应
-4. **查询灵活**：支持精确匹配、层级匹配、布尔逻辑组合等多种查询方式
-5. **ECS 集成**：完全基于 Bevy 的 ECS 架构，充分利用组件系统的优势
-
-## 兼容性
-
-| Bevy 版本 | 插件版本 |
-| --------- | -------- |
-| 0.18.1    | 0.2.0    |
+| Bevy 版本 | Crate 版本 |
+| --- | --- |
+| 0.20.1 | 0.4.0 |
+| 0.19.0 | 0.3.0 |
 
 ## 许可证
 
-本项目采用以下任一许可证：
-
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) 或 http://www.apache.org/licenses/LICENSE-2.0)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) 或 http://opensource.org/licenses/MIT)
-
-由你选择。
-
-## 致谢
-
-本项目灵感来源于虚幻引擎的 Gameplay Tag 系统，并针对 Rust 和 Bevy 生态系统进行了改编和优化。
+本项目采用 MIT 许可证（[LICENSE](LICENSE) 或 http://opensource.org/licenses/MIT）。

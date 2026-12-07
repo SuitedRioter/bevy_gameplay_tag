@@ -1,358 +1,212 @@
 # Bevy Gameplay Tag
 
-A powerful and flexible hierarchical gameplay tag system for the Bevy game engine, inspired by Unreal Engine's Gameplay Tag system.
+A lightweight, hierarchical gameplay tag system for the Bevy game engine, inspired by Unreal Engine's Gameplay Tags.
 
-[![License](https://img.shields.io/badge/license-MIT%2FApache-blue.svg)](LICENSE-MIT)
-[![Bevy](https://img.shields.io/badge/Bevy-0.18-blue)](https://bevyengine.org)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Bevy](https://img.shields.io/badge/Bevy-0.20.1-blue)](https://bevyengine.org)
 
 [English](README.md) | [简体中文](README_zh.md)
 
 ## Features
 
-- **Hierarchical Tag System**: Create parent-child tag relationships (e.g., `Ability.Skill.Fire`)
-- **Flexible Matching**: Support for both exact and hierarchical tag matching
-- **Reference Counting**: Track tag counts with automatic event notifications
-- **Complex Queries**: Build sophisticated tag queries with boolean logic
-- **Event-Driven**: Observer pattern for responding to tag changes
-- **JSON Configuration**: Define your tag hierarchy in external JSON files
-- **High Performance**: Optimized with string interning and binary search
-- **Type Safe**: Leverages Rust's type system for compile-time safety
+- **Compact 4-byte handles**: `GameplayTag(NonZeroU32)` with niche optimization (`Option<GameplayTag>` is also 4 bytes) — fast `Copy`, `Eq`, `Ord`, and `Hash`.
+- **World-scoped registry**: `GameplayTagRegistry` is a Bevy `Resource` (no global static singletons), ensuring complete isolation across multiple `World` instances and parallel tests.
+- **Zero-registry-borrow read queries**: `GameplayTagContainer` pre-expands implicit parent tags on write, so `has_tag`, `has_any`, `has_all`, `GameplayTagQuery`, and `GameplayTagRequirements` run purely on `Query<&GameplayTags>`.
+- **Reference-counted tags & RAII batches**: `GameplayTagCountContainer` tracks explicit and aggregated ancestor counts with effective-delta clamping and `TagCountBatch` deferred parent rebuilds.
+- **Dual ECS event channels**:
+  - Immediate reactive `EntityEvent`s: `GameplayTagCountChanged`, `GameplayTagAdded`, `GameplayTagRemoved`
+  - Frame-buffered `Message`: `GameplayTagChangeMessage` (for pull-based `MessageReader`)
+- **Algebraic boolean queries**: `GameplayTagQueryExpr` / `GameplayTagQuery` prevent invalid mixed expressions or cyclic graphs at compile time and support fast in-place tag replacement.
+- **Typed tag macro & data-driven JSON loader**: `define_gameplay_tags!` generates a `Resource` + `FromWorld` struct of registered handles, and optional JSON loading supports `name`/`desc`, `Name`/`Desc`, `tagName`/`description`, and `tag_name`/`description`.
+- **Zero rendering coupling**: Depends only on `bevy_app`, `bevy_ecs`, and `log` (with optional `serde`, `serde_json`, and `bevy_reflect`).
 
-## Installation
+## Feature Flags
 
-Add this to your `Cargo.toml`:
-
-```toml
-[dependencies]
-bevy_gameplay_tag = "0.2.0"
-bevy = "0.18.1"
-```
+| Feature | Default | Description |
+| --- | --- | --- |
+| `json` | **Yes** | Enables `serde` and `serde_json` helpers (`load_from_json_str`, `load_from_json_file`, `register_gameplay_tags_from_json`, `register_gameplay_tags_from_json_file`). |
+| `serde` | Via `json` | Enables `Serialize` / `Deserialize` for `GameplayTagName` and `GameplayTagTableRow`. |
+| `reflect` | No | Derives and registers `bevy_reflect::Reflect` for all core tag types, components, and events. |
 
 ## Quick Start
 
-### 1. Add the Plugin
+Add `bevy_gameplay_tag` to your `Cargo.toml`:
+
+```toml
+[dependencies]
+bevy_gameplay_tag = "0.4.0"
+bevy = "0.20.1"
+```
+
+Define strongly-typed tags with `define_gameplay_tags!`, attach `GameplayTags` to entities, mutate through `EntityCommands`, and react with Bevy observers:
 
 ```rust
 use bevy::prelude::*;
-use bevy_gameplay_tag::GameplayTagsPlugin;
+use bevy_gameplay_tag::prelude::*;
+
+define_gameplay_tags! {
+    pub struct CombatTags {
+        pub status: "Status",
+        pub status_burn: "Status.Debuff.Burn" => "Periodic fire damage",
+        pub status_freeze: "Status.Debuff.Freeze" => "Unable to act",
+        pub status_haste: "Status.Buff.Haste",
+    }
+}
 
 fn main() {
     App::new()
         .add_plugins(DefaultPlugins)
-        .add_plugins(GameplayTagsPlugin::default())
+        .add_plugins(GameplayTagPlugin)
+        .init_resource::<CombatTags>()
+        .add_systems(Startup, setup)
         .run();
 }
+
+fn setup(mut commands: Commands, tags: Res<CombatTags>) {
+    let hero = commands.spawn(GameplayTags::new()).id();
+    commands.entity(hero).observe(on_tag_added);
+    commands.entity(hero).add_gameplay_tag(tags.status_burn);
+}
+
+fn on_tag_added(on: On<GameplayTagAdded>, registry: Res<GameplayTagRegistry>) {
+    let name = registry.name(on.tag).unwrap_or("<unknown>");
+    info!("Entity {} gained tag: {name}", on.entity);
+}
 ```
 
-### 2. Define Your Tags (JSON)
+## Loading Tags from JSON
 
-Create a `tag_data.json` file:
+`GameplayTagTableRow` accepts `name`/`desc`, `Name`/`Desc`, `tagName`/`description`, and `tag_name`/`description`:
 
 ```json
-{
-  "GameplayTagList": [
-    {
-      "Tag": "Ability",
-      "DevComment": "Root tag for all abilities"
-    },
-    {
-      "Tag": "Ability.Skill",
-      "DevComment": "Skills subcategory"
-    },
-    {
-      "Tag": "Ability.Skill.Fire",
-      "DevComment": "Fire skill"
-    },
-    {
-      "Tag": "Status.Buff",
-      "DevComment": "Positive status effects"
-    },
-    {
-      "Tag": "Status.Debuff",
-      "DevComment": "Negative status effects"
-    }
-  ]
-}
+[
+  { "name": "Status.Buff.Haste", "desc": "Movement speed increase" },
+  { "tag_name": "Status.Debuff.Silence", "description": "Cannot cast abilities" }
+]
 ```
 
-Load it in your app:
+Register them at app startup:
 
 ```rust
-use bevy_gameplay_tag::{GameplayTagsPlugin, GameplayTagsSettings};
+use bevy_app::App;
+use bevy_gameplay_tag::prelude::*;
 
-App::new()
-    .add_plugins(GameplayTagsPlugin::new("assets/tag_data.json"))
-    .run();
+let mut app = App::new();
+app.add_plugins(GameplayTagPlugin)
+    .register_gameplay_tags_from_json_file("examples/tag_data.json");
 ```
 
-### 3. Use Tags in Your Game
+Or validate and load fallibly via `GameplayTagRegistry::load_from_json_str` / `load_from_json_file`.
+
+## Modifying & Observing Entity Tags
+
+### Via `EntityCommands` (regular systems)
 
 ```rust
-use bevy::prelude::*;
-use bevy_gameplay_tag::*;
+commands.entity(entity).add_gameplay_tag(tags.status_burn);
+commands.entity(entity).remove_gameplay_tag(tags.status_burn);
+commands.entity(entity).set_gameplay_tag_count(tags.status_haste, 3);
+commands.entity(entity).clear_gameplay_tags();
 
-fn setup(mut commands: Commands) {
-    // Spawn an entity with a tag count container
-    commands.spawn(GameplayTagCountContainer::new());
-}
+// Atomic multi-step transaction (events fire after all changes commit)
+commands
+    .entity(entity)
+    .apply_gameplay_tag_changes(move |counts, registry, changes| {
+        let mut batch = counts.batch(registry, changes);
+        batch.update_tag_count(tags.status_burn, -1);
+        batch.update_tag_count(tags.status_haste, 1);
+        batch.finish();
+    });
+```
 
-fn add_tags_system(
-    mut query: Query<(Entity, &mut GameplayTagCountContainer)>,
-    tags_manager: Res<GameplayTagsManager>,
-    mut commands: Commands,
+### Via Synchronous `World` Helpers (exclusive systems / tests)
+
+- `update_entity_tag_count(world, entity, tag, delta)`
+- `update_entity_tag_counts(world, entity, &container, delta)`
+- `set_entity_tag_count(world, entity, tag, new_count)`
+- `notify_entity_tag_stack_change(world, entity, tag)`
+- `clear_entity_gameplay_tags(world, entity)`
+- `apply_entity_tag_changes(world, entity, |counts, registry, changes| { ... })`
+
+### Read-Only Queries & Buffered Messages
+
+```rust
+fn check_status(
+    query: Query<&GameplayTags>,
+    tags: Res<CombatTags>,
+    mut reader: MessageReader<GameplayTagChangeMessage>,
 ) {
-    for (entity, mut tag_container) in query.iter_mut() {
-        let fire_skill = GameplayTag::new("Ability.Skill.Fire");
-
-        // Add a tag (increments count by 1)
-        tag_container.update_tag_count(
-            &fire_skill,
-            1,
-            &tags_manager,
-            &mut commands,
-            entity,
-        );
-
-        // Check if entity has the tag
-        if tag_container.has_matching_gameplay_tag(&fire_skill) {
-            println!("Entity has fire skill!");
+    for owned in &query {
+        if owned.has_tag(tags.status) {
+            let stacks = owned.count(tags.status_burn);
+            let _ = stacks;
         }
+    }
 
-        // Check parent tags (hierarchical matching)
-        let ability_tag = GameplayTag::new("Ability");
-        if tag_container.has_matching_gameplay_tag(&ability_tag) {
-            println!("Entity has some ability!");
-        }
+    for msg in reader.read() {
+        let _ = (msg.entity, msg.change);
     }
 }
 ```
 
-## Core Concepts
-
-### GameplayTag
-
-The fundamental building block representing a single tag:
+## Queries & Requirements
 
 ```rust
-let tag = GameplayTag::new("Ability.Skill.Fire");
+use bevy_gameplay_tag::prelude::*;
 
-// Exact matching
-tag.matches_tag_exact(&other_tag);
+let query = GameplayTagQuery::build(GameplayTagQueryExpr::all_expr([
+    GameplayTagQueryExpr::all_tags([tags.status_haste]),
+    GameplayTagQueryExpr::no_tags([tags.status_freeze]),
+]))
+.with_description("Hasted and not frozen");
 
-// Hierarchical matching (Fire matches Ability.Skill)
-tag.matches_tag(&parent_tag, &tags_manager);
-```
-
-### GameplayTagContainer
-
-A collection of tags with query capabilities:
-
-```rust
-let mut container = GameplayTagContainer::new();
-
-// Add tags
-container.add_tag(fire_tag, &tags_manager);
-container.add_tag(ice_tag, &tags_manager);
-
-// Query tags
-container.has_tag(&fire_tag);              // Check for tag or parent
-container.has_tag_exact(&fire_tag);        // Exact match only
-container.has_any(&other_container);       // Any intersection
-container.has_all(&required_tags);         // All tags present
-```
-
-### GameplayTagCountContainer
-
-Reference-counted tags with event notifications:
-
-```rust
-let mut tag_container = GameplayTagCountContainer::new();
-
-// Increment tag count
-tag_container.update_tag_count(&tag, 1, &tags_manager, &mut commands, entity);
-
-// Decrement tag count
-tag_container.update_tag_count(&tag, -1, &tags_manager, &mut commands, entity);
-
-// Set absolute count
-tag_container.set_tag_count(&tag, 5, &tags_manager, &mut commands, entity);
-
-// Get current count
-let count = tag_container.get_tag_count(&tag);
-```
-
-### Tag Change Events
-
-React to tag changes using Bevy's observer pattern:
-
-```rust
-fn setup(mut commands: Commands) {
-    let entity = commands.spawn(GameplayTagCountContainer::new()).id();
-
-    // Observe tag changes
-    commands.entity(entity).observe(on_tag_changed);
-}
-
-fn on_tag_changed(trigger: Trigger<OnGameplayEffectTagCountChanged>) {
-    let event = trigger.event();
-
-    match event.event_type {
-        GameplayTagEventType::NewOrRemoved => {
-            println!("Tag {} was added or removed", event.tag);
-        }
-        GameplayTagEventType::AnyCountChanged => {
-            println!("Tag {} count changed to {}", event.tag, event.tag_count);
-        }
-    }
-}
-```
-
-### Complex Queries
-
-Build sophisticated tag queries with boolean logic:
-
-```rust
-// Create a query expression
-let mut expr = GameplayTagQueryExpression::new();
-expr.all_tags_match()
-    .add_tag(GameplayTag::new("Ability.Skill.Fire"));
-expr.no_tags_match()
-    .add_tag(GameplayTag::new("Status.Debuff.Silence"));
-
-let query = GameplayTagQuery::new(expr);
-
-// Test against a container
-if query.matches(&container) {
-    println!("Entity can cast fire skill!");
-}
-```
-
-### Tag Requirements
-
-Define declarative tag requirements:
-
-```rust
 let mut requirements = GameplayTagRequirements::new();
+requirements.require_tags.add_tag(tags.status_haste, &registry);
+requirements.ignore_tags.add_tag(tags.status_freeze, &registry);
 
-// Must have these tags
-requirements.require_tags.add_tag(
-    GameplayTag::new("Ability.Skill"),
-    &tags_manager
-);
-
-// Must NOT have these tags
-requirements.ignore_tags.add_tag(
-    GameplayTag::new("Status.Debuff.Silence"),
-    &tags_manager
-);
-
-// Check if requirements are met
-if requirements.requirements_met(&entity_tags) {
-    println!("Can use ability!");
-}
+let passes_query = owned_tags.matches_query(&query);
+let meets_req = owned_tags.meets_requirements(&requirements);
 ```
 
-## Use Cases
+## Example App
 
-### Skill System
-
-```rust
-// Define skill tags
-let fire_skill = GameplayTag::new("Ability.Skill.Fire");
-let cooldown = GameplayTag::new("Cooldown.Skill.Fire");
-
-// Cast skill
-tag_container.update_tag_count(&fire_skill, 1, &tags_manager, &mut commands, entity);
-tag_container.update_tag_count(&cooldown, 1, &tags_manager, &mut commands, entity);
-
-// Check if skill is on cooldown
-if tag_container.has_matching_gameplay_tag(&cooldown) {
-    println!("Skill is on cooldown!");
-}
-```
-
-### Buff/Debuff System
-
-```rust
-// Stack buffs with reference counting
-let strength_buff = GameplayTag::new("Status.Buff.Strength");
-
-// Add 3 stacks
-tag_container.update_tag_count(&strength_buff, 3, &tags_manager, &mut commands, entity);
-
-// Get stack count
-let stacks = tag_container.get_tag_count(&strength_buff);
-println!("Strength buff has {} stacks", stacks);
-```
-
-### State Machine
-
-```rust
-// Define states as tags
-let idle = GameplayTag::new("State.Idle");
-let running = GameplayTag::new("State.Running");
-let jumping = GameplayTag::new("State.Jumping");
-
-// Transition states
-tag_container.set_tag_count(&idle, 0, &tags_manager, &mut commands, entity);
-tag_container.set_tag_count(&running, 1, &tags_manager, &mut commands, entity);
-```
-
-### Team/Faction System
-
-```rust
-let player_team = GameplayTag::new("Teams.Player");
-let monster_team = GameplayTag::new("Teams.Monster");
-
-// Check if entities are on the same team
-if entity1_tags.has_any(&entity2_tags) {
-    println!("Same team!");
-}
-```
-
-## Performance
-
-- **String Interning**: Uses `string_cache` for efficient string storage and comparison
-- **Binary Search**: O(log n) tag lookups in sorted containers
-- **Lazy Updates**: Parent tags are updated only when necessary
-- **Efficient Counting**: HashMap-based reference counting
-
-## Examples
-
-Check out the [examples](examples/) directory for complete working examples:
+Run the interactive example (requires `reflect` for `WorldInspectorPlugin`):
 
 ```bash
-cargo run --example example
+cargo run --example example --features reflect
 ```
+
+| Key | Action |
+| --- | --- |
+| Space | Add 1 stack of `Status.Damaged` to Player |
+| B | Set `Buff.Strength` to 3 stacks |
+| R | Remove 1 stack of `Buff.Strength` |
+| C | Clear all tags on Player |
+| I | Print current tag counts for all entities |
 
 ## Architecture
 
-```
+```text
 src/
-├── lib.rs                          # Module exports
-├── gameplay_tag.rs                 # Core tag definition
-├── gameplay_tags_manager.rs        # Tag manager
-├── gameplay_tag_container.rs       # Tag container and query system
-├── gameplay_tag_count_container.rs # Reference-counted tag container
-├── gameplay_tag_requirements.rs    # Tag requirements system
-└── gameplay_tags_plugin.rs         # Bevy plugin integration
+├── lib.rs              # Plugin entry point, prelude, and public re-exports
+├── tag.rs              # 4-byte GameplayTag handle, GameplayTagName, and error types
+├── registry.rs         # World-scoped GameplayTagRegistry and TagNode hierarchy
+├── container.rs        # Ordered GameplayTagContainer with pre-expanded parent tags
+├── count_container.rs  # Reference-counted container, TagCountChange, and RAII TagCountBatch
+├── query.rs            # Algebraic GameplayTagQueryExpr and GameplayTagQuery
+├── requirements.rs     # Standard require / ignore / query GameplayTagRequirements
+├── loader.rs           # GameplayTagTableRow and optional JSON loading helpers
+├── macros.rs           # define_gameplay_tags! declarative macro
+└── ecs.rs              # GameplayTags component, EntityEvents, Message, Commands & App extensions
 ```
 
 ## Compatibility
 
-| Bevy Version | Plugin Version |
-|--------------|----------------|
-| 0.18.1       | 0.2.0          |
+| Bevy Version | Crate Version |
+| --- | --- |
+| 0.20.1 | 0.4.0 |
+| 0.19.0 | 0.3.0 |
 
 ## License
 
-Licensed under either of:
-
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
-- MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
-
-at your option.
-
-## Acknowledgments
-
-This project is inspired by Unreal Engine's Gameplay Tag system, adapted for the Rust and Bevy ecosystem.
+Licensed under the MIT license ([LICENSE](LICENSE) or http://opensource.org/licenses/MIT).
